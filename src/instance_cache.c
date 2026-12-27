@@ -1,6 +1,7 @@
 #include "instance_cache.h"
 #include "shell_detour.h"
 #include "debug_log.h"
+#include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr/lw_mutex.h>
 #include <psp2/kernel/threadmgr/thread.h>
 #include <stdint.h>
@@ -45,7 +46,11 @@ typedef struct { uint32_t shell, paf, text, data, pool_slot, initialize, request
 #include "paf_profiles.h"
 static const PafLayout *paf_layout;
 
-#define MAX_IMAGES 8192U
+/* The first page of records is always there. More pages are only taken from
+ * SceShell when that many images are alive, and are kept from then on. */
+#define IMAGES_PER_PAGE 1024U
+#define MAX_IMAGE_PAGES 8U
+#define MAX_IMAGES (IMAGES_PER_PAGE * MAX_IMAGE_PAGES)
 #define MAX_PINS 32U
 typedef struct { SceUID thread; Image *image; Surface *surface; unsigned int busy; } Pin;
 static const Profile *profile;
@@ -53,7 +58,8 @@ static IconPool *volatile *icon_pool_slot;
 static _Atomic(Pool *) pool;
 static const uintptr_t *original_pool, *original_primary, *original_handle;
 static uintptr_t pool_table[7], image_table[30];
-static Image *images[MAX_IMAGES];
+static Image *images[IMAGES_PER_PAGE];
+static Image **image_pages[MAX_IMAGE_PAGES] = {images};
 static atomic_uint image_count;
 static Pin pins[MAX_PINS];
 static SceKernelLwMutexWork *cache_mutex, *surface_mutex;
@@ -72,6 +78,23 @@ static unsigned int pending, transfers, stale_pins, rejected;
 
 static int sample(unsigned int n) { return n <= 16 || !(n & 63U); }
 static Image *from_handle(Handle *handle) { return (Image *)((uint8_t *)handle - offsetof(Image, handle)); }
+static Image **image_record(unsigned int i) { return &image_pages[i / IMAGES_PER_PAGE][i % IMAGES_PER_PAGE]; }
+/* Called with the cache mutex held. */
+static int reserve_image_record(unsigned int i)
+{
+	if (i >= MAX_IMAGES) return 0;
+	Image ***page = &image_pages[i / IMAGES_PER_PAGE];
+	if (*page) return 1;
+	void *memory = NULL;
+	SceUID block = sceKernelAllocMemBlock("livearea_nolimits_images",
+		SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, sizeof(images), NULL);
+	if (block < 0) return 0;
+	if (sceKernelGetMemBlockBase(block, &memory) < 0 || !memory) {
+		sceKernelFreeMemBlock(block); return 0;
+	}
+	*page = memory;
+	return 1;
+}
 static int owned(const Image *image)
 {
 	return ready && pool && icon_pool_slot && *icon_pool_slot &&
@@ -154,8 +177,9 @@ static uintptr_t destroy_image(Image *image, unsigned int slot, int interface)
 	lock_cache(cache_mutex);
 	for (unsigned int i=0;i<MAX_PINS;++i)
 		if (pins[i].image == image) clear_pin(&pins[i]);
-	for (unsigned int i=0;i<image_count;++i) if (images[i] == image) {
-		images[i] = images[--image_count]; images[image_count] = NULL; break;
+	for (unsigned int i=0;i<image_count;++i) if (*image_record(i) == image) {
+		Image **last = image_record(--image_count);
+		*image_record(i) = *last; *last = NULL; break;
 	}
 	__atomic_store_n(&image->handle.vtable, original_handle, __ATOMIC_RELEASE);
 	__atomic_store_n(&image->vtable, original_primary, __ATOMIC_RELEASE);
@@ -181,8 +205,8 @@ static void register_image(Handle *handle)
 #endif
 	if (lock_cache(cache_mutex) < 0) return;
 	if (handle->vtable == original_handle && image->vtable == original_primary && owned(image)) {
-		if (image_count < MAX_IMAGES) {
-			images[image_count++] = image;
+		if (reserve_image_record(image_count)) {
+			*image_record(image_count++) = image;
 			__atomic_store_n(&image->vtable, &image_table[2], __ATOMIC_RELEASE);
 			__atomic_store_n(&image->handle.vtable, &image_table[20], __ATOMIC_RELEASE);
 			++registered_total;
@@ -220,9 +244,11 @@ static void *pool_allocate(Pool *self, unsigned int alignment, unsigned int size
 	while (!result && budget--) {
 		Image *victim = NULL; uint32_t oldest = 0, now = *cache_clock;
 		unsigned int count = image_count;
-		for (unsigned int i=0;i<count;++i) if (eligible(images[i])) {
-			uint32_t age = now-images[i]->last_used;
-			if (!victim || age > oldest) { victim=images[i]; oldest=age; }
+		for (unsigned int i=0;i<count;++i) {
+			Image *image = *image_record(i);
+			if (!eligible(image)) continue;
+			uint32_t age = now-image->last_used;
+			if (!victim || age > oldest) { victim=image; oldest=age; }
 		}
 		if (!victim || !eligible(victim)) break;
 		Surface *surface = victim->surface;

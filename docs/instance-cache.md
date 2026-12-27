@@ -36,7 +36,9 @@ a temporary per-thread reference that the following getter transfers into the
 native binding path. Native code releases it after binding/callbacks. Other status
 callers and real decoder errors keep their original handling.
 
-A weak registry tracks images without retaining them. Native destructor callbacks
+A weak registry tracks images without retaining them. It has room for 1024 images
+and takes one more 4 KiB page from SceShell for every further 1024, up to 8192.
+Images that do not fit keep their native behavior. Native destructor callbacks
 remove records, clear temporary pins and restore both original tables before
 delegating destruction. The native pool lifetime contract still applies: its
 users must finish before the pool is destroyed. Runtime unloading is refused

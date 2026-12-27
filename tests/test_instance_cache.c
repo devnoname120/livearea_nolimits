@@ -18,6 +18,22 @@ static int mutex_contended,recursive_probe,recursive_result;
 static Image a,b,c,foreign_image;
 static struct { Surface s; unsigned int bytes; } surfaces[4];
 
+static int memory_failure;
+static unsigned int memory_blocks;
+static Image *memory_pages[MAX_IMAGE_PAGES][IMAGES_PER_PAGE];
+SceUID sceKernelAllocMemBlock(const char *name,unsigned int type,unsigned int size,void *option)
+{
+	(void)name;assert(mutex_depth);assert(type==SCE_KERNEL_MEMBLOCK_TYPE_USER_RW&&size==sizeof(memory_pages[0])&&!option);
+	if(memory_failure==1)return -1;
+	return (SceUID)++memory_blocks;
+}
+int sceKernelGetMemBlockBase(SceUID uid,void **base)
+{
+	if(memory_failure==2)return -1;
+	*base=memory_pages[uid];return 0;
+}
+int sceKernelFreeMemBlock(SceUID uid) { assert((unsigned)uid==memory_blocks);--memory_blocks;return 0; }
+
 int sceKernelGetThreadId(void) { return current_thread; }
 int sceKernelTryLockLwMutex(SceKernelLwMutexWork *which,int count)
 {
@@ -195,6 +211,41 @@ static void check_destruction(void)
 	reset();assert(pool_dtor1(&object)==0x6789&&!ready&&!pool);
 }
 
+static int check_record(Image *image,unsigned int index)
+{
+	return *image_record(index)==image&&image->vtable==&image_table[2];
+}
+static void check_registry_growth(void)
+{
+	static Image many[MAX_IMAGES+1];
+	reset();
+	for(unsigned i=0;i<=MAX_IMAGES;++i) {
+		if(i==IMAGES_PER_PAGE) { /* No memory, then a page without an address. */
+			assert(!memory_blocks);
+			memory_failure=1;make_image(&many[i],0,i);assert(rejected==1&&image_count==i);
+			memory_failure=2;make_image(&many[i],0,i);assert(rejected==2&&image_count==i&&!memory_blocks);
+			assert(many[i].vtable==original_primary&&many[i].handle.vtable==original_handle);
+			memory_failure=0;
+		}
+		make_image(&many[i],0,i);
+	}
+	assert(image_count==MAX_IMAGES&&memory_blocks==MAX_IMAGE_PAGES-1&&rejected==3);
+	assert(many[MAX_IMAGES].vtable==original_primary);
+	for(unsigned i=0;i<MAX_IMAGES;++i)assert(check_record(&many[i],i));
+	/* The last record moves across pages into the hole. */
+	image_dtor1(&many[5]);
+	assert(image_count==MAX_IMAGES-1&&check_record(&many[MAX_IMAGES-1],5)&&!*image_record(MAX_IMAGES-1));
+	while(image_count)image_dtor1(*image_record(image_count-1));
+	/* Pages are kept and used again. */
+	for(unsigned i=0;i<MAX_IMAGES;++i)make_image(&many[i],0,i);
+	assert(image_count==MAX_IMAGES&&memory_blocks==MAX_IMAGE_PAGES-1);
+	/* The oldest image is found on any page. */
+	reset();
+	for(unsigned i=0;i<=IMAGES_PER_PAGE;++i)make_image(&many[i],i==IMAGES_PER_PAGE,i==IMAGES_PER_PAGE?1:50);
+	assert(pool_allocate(&object,16,1));
+	assert(!many[IMAGES_PER_PAGE].surface&&evictions==1);
+}
+
 /* Unused startup dependencies; firmware/startup ABI is tested with ARM code. */
 int taiGetModuleInfo(const char *name,tai_module_info_t *m) { (void)name;(void)m;return -1; }
 int sceKernelGetModuleInfo(SceUID m,SceKernelModuleInfo *i) { (void)m;(void)i;return -1; }
@@ -205,9 +256,9 @@ int instance_request_original(void *a,void **b,void *c,unsigned int d,unsigned i
 
 int main(void)
 {
-	check_lru();check_protection();check_consumer();check_pin_lifetime();check_destruction();
+	check_lru();check_protection();check_consumer();check_pin_lifetime();check_destruction();check_registry_growth();
 #if !LIVEAREA_DEBUG_LOGGING
 	assert(test_debug_capture_count("[instance-cache]")==0);
 #endif
-	puts("Instance cache: LRU/ties/wrap, retries, protected/foreign images, contention, pending reload, pin transfer, nesting, cross-thread ownership, cancellation/destruction and address reuse passed");
+	puts("Instance cache: LRU/ties/wrap, retries, protected/foreign images, contention, pending reload, pin transfer, nesting, cross-thread ownership, cancellation/destruction, address reuse and registry growth passed");
 }
