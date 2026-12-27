@@ -76,6 +76,7 @@ target_link_libraries(livearea_nolimits
 	taihen_stub
 	SceKernelModulemgr_stub
 	SceKernelThreadMgr_stub
+	SceSysmem_stub
 	# System imports must precede newlib's application-runtime definitions.
 	SceLibKernel_stub
 	c
